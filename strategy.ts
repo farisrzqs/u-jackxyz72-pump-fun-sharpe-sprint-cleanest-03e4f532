@@ -8,8 +8,9 @@
 // Sharpe layer: the score is the hourly Sharpe ratio over a 6-hour
 // window, so the left tail of each hour's return is capped. Equity is
 // tracked per wall-clock hour from event timestamps; once the running
-// hour is down 0.10%, no new entries (or adds) open until the next hour.
-// A pacing probe keeps the 20-distinct-mint guardrail on schedule.
+// hour is down 0.06%, no new entries (or adds) open until the next hour.
+// A pacing probe keeps the 20-distinct-mint guardrail on schedule; probes
+// still fire during a blocked hour so the guardrail cannot stall.
 //
 // Deterministic: decisions use only batch data and state tracked from
 // it. No wall clock reads, no randomness, sorted iteration where order
@@ -38,9 +39,9 @@ const MIN_REAL_SOL = 3n * LAMPORTS_PER_SOL;
 const MIN_HIGH_REAL_SOL = 3n * LAMPORTS_PER_SOL;
 const STRONG_REAL_SOL = 25n * LAMPORTS_PER_SOL;
 const FLOW_TRADES = 6;
-const MIN_BUYS = 3;
-const TRANCHE_STRONG = LAMPORTS_PER_SOL / 20n; // 0.05 SOL
-const MAX_POS_STRONG = LAMPORTS_PER_SOL / 20n; // single tranche, no adds
+const MIN_BUYS = 5;
+const TRANCHE_STRONG = LAMPORTS_PER_SOL / 5n; // 0.20 SOL
+const MAX_POS_STRONG = LAMPORTS_PER_SOL / 5n; // single tranche, no adds
 const TRANCHE_WEAK = LAMPORTS_PER_SOL / 100n; // 0.01 SOL
 const MAX_POS_WEAK = LAMPORTS_PER_SOL / 100n; // single tranche, no adds
 const MAX_WEAK_OPEN = 2;
@@ -55,7 +56,7 @@ const BUY_SLIPPAGE_BPS = 500;
 const SELL_SLIPPAGE_BPS = 3_000;
 const MAX_ENTRIES_PER_BATCH = 2;
 /** Stop opening new risk once the running hour's equity return is below this. */
-const HOUR_LOSS_BUDGET = -0.001; // -0.10%
+const HOUR_LOSS_BUDGET = -0.0006; // -0.06%
 /** Guardrail pacing: aim for this many distinct mints, one per PACE_SLOTS. */
 const TARGET_MINTS = 24;
 const PACE_SLOTS = 2_000;
@@ -213,12 +214,7 @@ export function onBatch(state: BotState, batch: Batch): OrderInput[] {
     const stale = slot - entrySlot >= (b.strong ? MAX_HOLD_STRONG : MAX_HOLD_WEAK);
     if (b.probe || gain >= TAKE_PROFIT || gain <= -STOP_LOSS || stale) {
       if (pendingMints.has(mint)) continue;
-      const piece = h.token_amount / 2n;
-      const amounts = piece > 0n ? [piece, h.token_amount - piece] : [h.token_amount];
-      for (const amount of amounts) {
-        if (orders.length >= cap) break;
-        orders.push({ side: 'sell', mint, token_amount: amount, max_slippage_bps: SELL_SLIPPAGE_BPS });
-      }
+      orders.push({ side: 'sell', mint, token_amount: h.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS });
       b.exiting = true;
       continue;
     }
@@ -253,7 +249,6 @@ export function onBatch(state: BotState, batch: Batch): OrderInput[] {
   for (const mint of touched) {
     if (orders.length >= cap || entries >= MAX_ENTRIES_PER_BATCH) break;
     if (open >= state.hello.caps.max_open_positions) break;
-    if (hourBlocked) break;
     if (state.positions.has(mint) || pendingMints.has(mint)) continue;
     const curve = state.curves.get(mint);
     if (curve === undefined || curve.complete) continue;
@@ -300,6 +295,8 @@ export function onBatch(state: BotState, batch: Batch): OrderInput[] {
       if (!behindPace || roundTripMints.has(mint) || !last.isBuy) continue;
       probe = true;
     }
+    // Blocked hour: only guardrail probes may open; real entries wait.
+    if (hourBlocked && !probe) continue;
     if (!strong && weakOpen >= MAX_WEAK_OPEN && !probe) continue;
 
     let amount = probe ? MIN_BUY : strong ? TRANCHE_STRONG : TRANCHE_WEAK;
